@@ -126,7 +126,7 @@ func (r *ExtensionInstanceResource) Create(ctx context.Context, req resource.Cre
 
 	request := sdk.CreateExtensionInstance{
 		Label:       sdk.PtrString(data.Label.ValueString()),
-		ExtensionId: sdk.PtrInt64(extensionId),
+		ExtensionId: extensionId,
 	}
 
 	if len(data.InputVariables) > 0 {

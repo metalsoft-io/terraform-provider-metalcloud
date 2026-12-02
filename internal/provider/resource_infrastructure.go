@@ -156,7 +156,7 @@ func (r *InfrastructureResource) Create(ctx context.Context, req resource.Create
 		InfrastructureCreate(sdk.InfrastructureCreate{
 			Label:  sdk.PtrString(data.Label.ValueString()),
 			SiteId: siteId,
-			Meta:   &sdk.InfrastructureMeta{Name: data.Label.ValueString()},
+			Meta:   &sdk.InfrastructureMeta{Name: sdk.PtrString(data.Label.ValueString())},
 		}).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{201}, "create infrastructure") {
