@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -35,6 +36,7 @@ type VmInstanceGroupResourceModel struct {
 	Label              types.String             `tfsdk:"label"`
 	InstanceCount      types.Int64              `tfsdk:"instance_count"`
 	VmTypeId           types.String             `tfsdk:"vm_type_id"`
+	VmPoolId           types.String             `tfsdk:"vm_pool_id"`
 	DiskSizeGb         types.Int64              `tfsdk:"disk_size_gbytes"`
 	OsTemplateId       types.String             `tfsdk:"os_template_id"`
 	NetworkConnections []NetworkConnectionModel `tfsdk:"network_connections"`
@@ -59,28 +61,50 @@ func (r *VmInstanceGroupResource) Schema(ctx context.Context, req resource.Schem
 				},
 			},
 			"infrastructure_id": schema.StringAttribute{
-				MarkdownDescription: "Infrastructure Id",
+				MarkdownDescription: "Infrastructure Id. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"label": schema.StringAttribute{
 				MarkdownDescription: "VM Instance Group label",
 				Required:            true,
 			},
 			"instance_count": schema.Int64Attribute{
-				MarkdownDescription: "VM Instance Group instance count",
+				MarkdownDescription: "VM Instance Group instance count. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
+				},
 			},
 			"vm_type_id": schema.StringAttribute{
-				MarkdownDescription: "VM Type Id",
+				MarkdownDescription: "VM Type Id. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"vm_pool_id": schema.StringAttribute{
+				MarkdownDescription: "VM Pool Id the instances are provisioned from. Changing it forces a new resource.",
+				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"disk_size_gbytes": schema.Int64Attribute{
-				MarkdownDescription: "Disk size in GB",
+				MarkdownDescription: "Disk size in GB. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
+				},
 			},
 			"os_template_id": schema.StringAttribute{
-				MarkdownDescription: "OS template Id",
+				MarkdownDescription: "OS template Id. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"network_connections": schema.SetNestedAttribute{
 				MarkdownDescription: "Network connections for the VM instance group",
@@ -141,11 +165,17 @@ func (r *VmInstanceGroupResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
+	vmPoolId, ok := convertTfStringToInt64(&resp.Diagnostics, "VM Pool Id", data.VmPoolId)
+	if !ok {
+		return
+	}
+
 	request := sdk.CreateVMInstanceGroup{
 		TypeId:        vmTypeId,
 		InstanceCount: sdk.PtrFloat32(float32(data.InstanceCount.ValueInt64())),
 		DiskSizeGB:    float32(data.DiskSizeGb.ValueInt64()),
 		OsTemplateId:  osTemplateId,
+		VmPoolId:      vmPoolId,
 	}
 
 	vmInstanceGroup, result, err := r.client.VMInstanceGroupAPI.
@@ -212,6 +242,16 @@ func (r *VmInstanceGroupResource) Create(ctx context.Context, req resource.Creat
 		}
 	}
 
+	// Store the connections as the API returns them, so that computed values such as
+	// interface_count are known in state.
+	if data.NetworkConnections != nil {
+		networkConnections, err := r.readVmNetworkConnections(ctx, &resp.Diagnostics, infrastructureId, vmInstanceGroup.Id)
+		if err != nil {
+			return
+		}
+		data.NetworkConnections = networkConnections
+	}
+
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -251,9 +291,20 @@ func (r *VmInstanceGroupResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	data.InstanceCount = types.Int64Value(int64(*vmInstanceGroup.InstanceCount))
+	// The group object holds the deployed configuration, while Update writes the design
+	// configuration in vmInstanceGroup.Config. Read the design-time attributes from Config
+	// so that state matches what Update writes before the next deploy.
+	if vmInstanceGroup.Config.InstanceCount != nil {
+		data.InstanceCount = types.Int64Value(int64(*vmInstanceGroup.Config.InstanceCount))
+	} else if vmInstanceGroup.InstanceCount != nil {
+		data.InstanceCount = types.Int64Value(int64(*vmInstanceGroup.InstanceCount))
+	}
+	data.Label = types.StringValue(vmInstanceGroup.Config.Label)
 	// data.VmTypeId = convertFloat32IdToTfString(vmInstanceGroup.TypeId)
 	data.DiskSizeGb = types.Int64Value(int64(vmInstanceGroup.DiskSizeGB))
+	if vmInstanceGroup.VmPoolId != nil {
+		data.VmPoolId = convertPtrInt64IdToTfString(vmInstanceGroup.VmPoolId)
+	}
 	// data.OsTemplateId = convertFloat32IdToTfString(vmInstanceGroup.VolumeTemplateId)
 
 	tflog.Trace(ctx, fmt.Sprintf("read VM instance group resource Id %s", data.VmInstanceGroupId.ValueString()))
@@ -264,14 +315,18 @@ func (r *VmInstanceGroupResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	data.NetworkConnections = networkConnections
+	// An empty result is stored as null unless the prior state held an empty
+	// set, so that both an omitted block and an explicit [] stay in sync.
+	if len(networkConnections) > 0 || data.NetworkConnections != nil {
+		data.NetworkConnections = networkConnections
+	}
 
 	tflog.Trace(ctx, fmt.Sprintf("read %d network connections for VM instance group resource Id %s", len(data.NetworkConnections), data.VmInstanceGroupId.ValueString()))
 
 	// Read custom variables
-	if vmInstanceGroup.CustomVariables != nil {
-		data.CustomVariables = make([]CustomVariableModel, 0, len(vmInstanceGroup.CustomVariables))
-		for name, value := range vmInstanceGroup.CustomVariables {
+	if vmInstanceGroup.Config.CustomVariables != nil {
+		data.CustomVariables = make([]CustomVariableModel, 0, len(vmInstanceGroup.Config.CustomVariables))
+		for name, value := range vmInstanceGroup.Config.CustomVariables {
 			data.CustomVariables = append(data.CustomVariables, CustomVariableModel{
 				Name:  types.StringValue(name),
 				Value: types.StringValue(fmt.Sprintf("%v", value)),
@@ -408,6 +463,16 @@ func (r *VmInstanceGroupResource) Update(ctx context.Context, req resource.Updat
 		}
 	}
 
+	// Store the connections as the API returns them, so that computed values such as
+	// interface_count are known in state.
+	if data.NetworkConnections != nil {
+		networkConnections, err := r.readVmNetworkConnections(ctx, &resp.Diagnostics, infrastructureId, vmInstanceGroupId)
+		if err != nil {
+			return
+		}
+		data.NetworkConnections = networkConnections
+	}
+
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -432,16 +497,23 @@ func (r *VmInstanceGroupResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	vmInstanceGroupConfig, response, err := r.client.VMInstanceGroupAPI.
-		GetVMInstanceGroupConfigInfo(ctx, infrastructureId, vmInstanceGroupId).
+	// The delete is checked against the revision of the group itself, not of its design
+	// configuration, which has its own revision. Sending the configuration revision fails
+	// with 412 Precondition Failed once the two differ.
+	vmInstanceGroup, response, err := r.client.VMInstanceGroupAPI.
+		GetInfrastructureVMInstanceGroup(ctx, infrastructureId, vmInstanceGroupId).
 		Execute()
-	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "get VM Instance Group config") {
+	if !ensureNoError(&resp.Diagnostics, err, response, []int{200, 404}, "get VM Instance Group") {
+		return
+	}
+	if response.StatusCode == 404 {
+		// Resource not found - nothing to delete
 		return
 	}
 
 	response, err = r.client.VMInstanceGroupAPI.
 		DeleteVMInstanceGroup(ctx, infrastructureId, vmInstanceGroupId).
-		IfMatch(fmt.Sprintf("%d", int(vmInstanceGroupConfig.Revision))).
+		IfMatch(etagOrRevision(response, vmInstanceGroup.Revision)).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{204, 404}, "delete VM Instance Group") {
 		return
@@ -454,8 +526,56 @@ func (r *VmInstanceGroupResource) Delete(ctx context.Context, req resource.Delet
 	tflog.Trace(ctx, fmt.Sprintf("deleted vm instance group resource Id %s", data.VmInstanceGroupId.ValueString()))
 }
 
+// ImportState imports a VM instance group by "<infrastructure_id>:<vm_instance_group_id>". The group can
+// only be read through its infrastructure. Read does not refresh label, vm_type_id or os_template_id, so
+// they are set here: the type and OS template are stored on the VM instances, and are taken from the
+// group's first VM instance. Left unset, the first plan after the import would replace the group.
 func (r *VmInstanceGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	infrastructureId, vmInstanceGroupId, ok := parseInfrastructureChildImportId(&resp.Diagnostics, req.ID, "vm_instance_group_id")
+	if !ok {
+		return
+	}
+
+	vmInstanceGroup, response, err := r.client.VMInstanceGroupAPI.
+		GetInfrastructureVMInstanceGroup(ctx, infrastructureId, vmInstanceGroupId).
+		Execute()
+	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "read VM Instance Group for import") {
+		return
+	}
+
+	vmInstances, response, err := r.client.VMInstanceGroupAPI.
+		GetVMInstanceGroupVMInstances(ctx, infrastructureId, vmInstanceGroupId).
+		Execute()
+	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "read VM Instances for import") {
+		return
+	}
+
+	if len(vmInstances.Data) == 0 || vmInstances.Data[0].OsTemplateId == nil {
+		resp.Diagnostics.AddError(
+			"Cannot Import VM Instance Group",
+			fmt.Sprintf("VM instance group %d in infrastructure %d has no VM instance with an OS template, so vm_type_id and os_template_id cannot be determined.",
+				vmInstanceGroupId, infrastructureId),
+		)
+		return
+	}
+
+	vmInstance := vmInstances.Data[0]
+	for _, other := range vmInstances.Data[1:] {
+		if other.TypeId != vmInstance.TypeId || other.OsTemplateId == nil || *other.OsTemplateId != *vmInstance.OsTemplateId {
+			resp.Diagnostics.AddWarning(
+				"VM Instances Differ",
+				fmt.Sprintf("The VM instances of group %d do not all have the same VM type and OS template. vm_type_id and os_template_id were taken from VM instance %d.",
+					vmInstanceGroupId, vmInstance.Id),
+			)
+			break
+		}
+	}
+
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("infrastructure_id"), convertInt64IdToTfString(infrastructureId))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("vm_instance_group_id"), convertInt64IdToTfString(vmInstanceGroupId))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("label"), types.StringValue(vmInstanceGroup.Label))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("vm_type_id"), convertInt64IdToTfString(vmInstance.TypeId))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("os_template_id"), convertInt64IdToTfString(*vmInstance.OsTemplateId))...)
 }
 
 func (r *VmInstanceGroupResource) createVmNetworkConnection(ctx context.Context, diagnostics *diag.Diagnostics, infrastructureId int64, vmInstanceGroupId int64, connection NetworkConnectionModel) error {
@@ -475,11 +595,19 @@ func (r *VmInstanceGroupResource) createVmNetworkConnection(ctx context.Context,
 		AccessMode:       accessMode,
 	}
 
-	if connection.Mtu.IsNull() {
+	if connection.Mtu.IsNull() || connection.Mtu.IsUnknown() {
 		request.Mtu = sdk.PtrInt32(1500) // Default MTU value
 	} else {
 		request.Mtu = sdk.PtrInt32(int32(connection.Mtu.ValueInt64()))
 	}
+
+	if connection.InterfaceCount.IsNull() || connection.InterfaceCount.IsUnknown() {
+		request.InterfaceCount = *sdk.NewNullableInt32(nil)
+	} else {
+		request.InterfaceCount = *sdk.NewNullableInt32(sdk.PtrInt32(int32(connection.InterfaceCount.ValueInt64())))
+	}
+
+	request.Dns = networkConnectionDns(connection, NetworkConnectionModel{})
 
 	_, response, err := r.client.VMInstanceGroupAPI.
 		CreateVMInstanceGroupNetworkConfigurationConnection(ctx, infrastructureId, vmInstanceGroupId).
@@ -511,6 +639,12 @@ func (r *VmInstanceGroupResource) readVmNetworkConnections(ctx context.Context, 
 		} else {
 			result[i].Mtu = types.Int64Null()
 		}
+		if conn.InterfaceCount.Get() != nil {
+			result[i].InterfaceCount = types.Int64Value(int64(*conn.InterfaceCount.Get()))
+		} else {
+			result[i].InterfaceCount = types.Int64Null()
+		}
+		setNetworkConnectionDns(&result[i], conn.Dns)
 	}
 
 	return result, nil
@@ -536,12 +670,24 @@ func (r *VmInstanceGroupResource) updateVmNetworkConnection(ctx context.Context,
 		request.AccessMode = &accessMode
 	}
 
-	if connection.Mtu != existingConnection.Mtu {
+	if !connection.Mtu.IsUnknown() && connection.Mtu != existingConnection.Mtu {
 		if connection.Mtu.IsNull() {
 			request.Mtu = nil
 		} else {
 			request.Mtu = sdk.PtrInt32(int32(connection.Mtu.ValueInt64()))
 		}
+	}
+
+	if !connection.InterfaceCount.IsUnknown() && connection.InterfaceCount != existingConnection.InterfaceCount {
+		if connection.InterfaceCount.IsNull() {
+			request.InterfaceCount = *sdk.NewNullableInt32(nil)
+		} else {
+			request.InterfaceCount = *sdk.NewNullableInt32(sdk.PtrInt32(int32(connection.InterfaceCount.ValueInt64())))
+		}
+	}
+
+	if networkConnectionDnsChanged(connection, existingConnection) {
+		request.Dns = networkConnectionDns(connection, existingConnection)
 	}
 
 	_, response, err := r.client.VMInstanceGroupAPI.

@@ -1,90 +1,34 @@
 ---
 page_title: "metalcloud_server_type Data Source - terraform-provider-metalcloud"
 description: |-
-  Server type data source for identifying available hardware configurations in MetalCloud
+  Server type data source for looking up a MetalCloud server type by label
 ---
 
 # metalcloud_server_type (Data Source)
 
-The `metalcloud_server_type` data source provides a mechanism to identify and retrieve information about available server hardware configurations in MetalCloud. Server types define the physical specifications (CPU, RAM, storage) that will be allocated to instances in a ServerInstanceGroup.
-
-## Understanding Server Types
-
-Server types in MetalCloud represent standardized hardware configurations available at specific sites. Each server type has:
-
-- **Fixed hardware specifications**: CPU cores, RAM capacity, local storage
-- **Site availability**: Not all server types are available at every site
+Resolves the Id of a **server type**, the hardware class used by [`metalcloud_server_instance_group`](../resources/server_instance_group.md), and exposes its storage layout: each storage controller with the RAID types and controller modes it supports and the disks attached to it. Use these to build the `storage_controllers` block of a server instance group.
 
 ## Example Usage
 
-### Basic Server Type Lookup
-
-```terraform
-# Locate a specific server type by name
-data "metalcloud_server_type" "large" {
-  server_type_name = "M.16.16.1.v3"
+```hcl
+data "metalcloud_server_type" "srv1" {
+  label = "M.16.64.2"
 }
 
-# Use the server type in a ServerInstanceGroup
-resource "metalcloud_instance_array" "web_cluster" {
-  infrastructure_id    = metalcloud_infrastructure.example.infrastructure_id
-  instance_array_label = "web-servers"
-  
-  instance_array_instance_count = 3
-  instance_array_ram_gbytes     = data.metalcloud_server_type.large.server_type_ram_gbytes
-  instance_array_processor_count = data.metalcloud_server_type.large.server_type_processor_count
-  
-  # Additional configuration...
-}
-```
-
-### Multiple Server Type Comparison
-
-```terraform
-# Compare different server types for workload sizing
-data "metalcloud_server_type" "small" {
-  server_type_name = "M.8.8.1.v3"
-}
-
-data "metalcloud_server_type" "medium" {
-  server_type_name = "M.16.16.1.v3"
-}
-
-data "metalcloud_server_type" "large" {
-  server_type_name = "M.32.32.2.v3"
-}
-
-# Use locals to select appropriate type based on environment
 locals {
-  server_types = {
-    development = data.metalcloud_server_type.small
-    staging     = data.metalcloud_server_type.medium
-    production  = data.metalcloud_server_type.large
+  # The first RAID-capable controller of the server type.
+  raid_controller = [
+    for c in data.metalcloud_server_type.srv1.storage_controllers : c
+    if contains(c.controller_modes_supported, "RAID")
+  ][0]
+}
+
+output "raid_controller_disks" {
+  value = {
+    controller = local.raid_controller.storage_controller_id
+    raid_types = local.raid_controller.raid_types_supported
+    disks      = local.raid_controller.disks
   }
-  
-  selected_server_type = local.server_types[var.environment]
-}
-```
-
-### Site-Specific Server Type Usage
-
-```terraform
-# Ensure server type is available at the target site
-data "metalcloud_server_type" "compute" {
-  server_type_name = "M.24.24.1.v3"
-}
-
-resource "metalcloud_instance_array" "compute_cluster" {
-  infrastructure_id = metalcloud_infrastructure.example.infrastructure_id
-  
-  # Verify compatibility with site requirements
-  instance_array_instance_count = var.instance_count
-  
-  # Reference server type specifications
-  instance_array_ram_gbytes     = data.metalcloud_server_type.compute.server_type_ram_gbytes
-  instance_array_processor_count = data.metalcloud_server_type.compute.server_type_processor_count
-  
-  # Additional configuration...
 }
 ```
 
@@ -92,54 +36,29 @@ resource "metalcloud_instance_array" "compute_cluster" {
 
 ### Required
 
-- `server_type_name` (String) The name of the server type to look up. Must match exactly with available server types at the target site.
+- `label` (String) Label of the server type.
 
 ### Read-Only
 
-- `server_type_id` (String) The unique identifier for the server type. Used by instance array resources for hardware allocation.
-- `server_type_processor_count` (Number) Number of CPU cores available in this server type.
-- `server_type_ram_gbytes` (Number) Amount of RAM in gigabytes available in this server type.
-- `server_type_disk_count` (Number) Number of local storage devices in this server type.
-- `server_type_disk_size_mbytes` (Number) Size of local storage devices in megabytes.
-- `server_type_description` (String) Human-readable description of the server type specifications.
+- `disk_count` (Number) Total number of disks of the server type.
+- `server_type_id` (String) Id of the server type.
+- `storage_controllers` (Attributes List) Storage controllers of the server type, sorted by controller Id. (see [below for nested schema](#nestedatt--storage_controllers))
 
-## Important Considerations
+<a id="nestedatt--storage_controllers"></a>
+### Nested Schema for `storage_controllers`
 
-### Site Availability
-- Server types are site-specific and may not be available at all locations
-- Use the MetalCloud CLI or UI to verify server type availability at your target site
-- Consider fallback server types for multi-site deployments
+Read-Only:
 
-### Resource Planning
-- Local storage is ephemeral and will be wiped when instances are deallocated
-- For persistent storage, use attached drives rather than relying on local storage
-- Consider memory and CPU requirements carefully as these cannot be changed after deployment
+- `controller_modes_supported` (List of String) Controller modes supported by the controller (`HBA`, `RAID`).
+- `disks` (Attributes List) Disks attached to the controller, grouped by size and type. (see [below for nested schema](#nestedatt--storage_controllers--disks))
+- `raid_types_supported` (List of String) RAID types supported by the controller (`RAID0`, `RAID1`, `RAID5`, `RAID10`).
+- `storage_controller_id` (String) Storage controller Id, as used by `storage_controller_id` and `controller_name` in `metalcloud_server_instance_group`.
 
-### Performance Implications
-- Higher-spec server types may have longer provisioning times
-- Network performance may vary between server type generations
-- Local storage performance is tied to the physical hardware configuration
+<a id="nestedatt--storage_controllers--disks"></a>
+### Nested Schema for `storage_controllers.disks`
 
-## Best Practices
+Read-Only:
 
-1. **Standardize on server types** across environments when possible for consistency
-2. **Document server type choices** and rationale for future reference
-3. **Test workloads** on target server types before production deployment
-4. **Monitor resource utilization** to optimize server type selection
-5. **Plan for growth** by selecting server types that can accommodate future scaling needs
-
-## Troubleshooting
-
-### Common Issues
-
-**Server type not found**: Verify the exact spelling and availability at your target site
-```bash
-metalcloud-cli server-types list --site-id <site_id>
-```
-
-**Insufficient resources**: Check site capacity for the requested server type
-```bash
-metalcloud-cli site show --id <site_id>
-```
-
-**Configuration mismatch**: Ensure ServerInstanceGroup configuration matches server type capabilities
+- `disk_count` (Number) Number of disks of this size and type.
+- `disk_size_gb` (Number) Disk size in GB.
+- `disk_type` (String) Disk type (`HDD`, `SSD`, `NVME` or `none`).

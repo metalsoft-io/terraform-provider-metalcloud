@@ -3,14 +3,15 @@ package provider
 import (
 	"context"
 	"fmt"
-	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	sdk "github.com/metalsoft-io/metalcloud-sdk-go"
@@ -35,6 +36,7 @@ type ServerInstanceGroupResourceModel struct {
 	InfrastructureId      types.String             `tfsdk:"infrastructure_id"`
 	Label                 types.String             `tfsdk:"label"`
 	Name                  types.String             `tfsdk:"name"`
+	Hostname              types.String             `tfsdk:"hostname"`
 	InstanceCount         types.Int32              `tfsdk:"instance_count"`
 	ServerTypeId          types.String             `tfsdk:"server_type_id"`
 	OsTemplateId          types.String             `tfsdk:"os_template_id"`
@@ -61,8 +63,11 @@ func (r *ServerInstanceGroupResource) Schema(ctx context.Context, req resource.S
 				},
 			},
 			"infrastructure_id": schema.StringAttribute{
-				MarkdownDescription: "Server Instance Group infrastructure Id",
+				MarkdownDescription: "Server Instance Group infrastructure Id. Changing it forces a new resource.",
 				Required:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 			},
 			"label": schema.StringAttribute{
 				MarkdownDescription: "Server Instance Group label",
@@ -71,6 +76,20 @@ func (r *ServerInstanceGroupResource) Schema(ctx context.Context, req resource.S
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Server Instance Group name",
 				Optional:            true,
+			},
+			"hostname": schema.StringAttribute{
+				MarkdownDescription: "Hostname of the group: the name of its DNS load balancing record, created on the network connections " +
+					"that set `provision_load_balancing_dns_record`. Up to 63 letters, digits and hyphens. When omitted, the record gets a generated name. " +
+					"Removing it from the configuration keeps the current hostname.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 63),
+					stringvalidator.RegexMatches(hostnameRegexp, "must contain only letters, digits and hyphens"),
+				},
 			},
 			"instance_count": schema.Int32Attribute{
 				MarkdownDescription: "Server Instance Group instance count",
@@ -156,6 +175,10 @@ func (r *ServerInstanceGroupResource) Create(ctx context.Context, req resource.C
 		OsTemplateId:        sdk.PtrInt64(osTemplateId),
 	}
 
+	if !data.Hostname.IsNull() && !data.Hostname.IsUnknown() {
+		request.Hostname = sdk.PtrString(data.Hostname.ValueString())
+	}
+
 	if data.StorageControllers != nil {
 		defaultCustomStorageProfile := sdk.ServerInstanceStorageProfile{}
 		defaultCustomStorageProfile.Controllers = []sdk.ServerInstanceStorageProfileController{}
@@ -210,6 +233,9 @@ func (r *ServerInstanceGroupResource) Create(ctx context.Context, req resource.C
 	}
 
 	data.ServerInstanceGroupId = convertInt64IdToTfString(serverInstanceGroup.Id)
+	if data.Hostname.IsUnknown() {
+		data.Hostname = types.StringPointerValue(serverInstanceGroup.Hostname)
+	}
 
 	tflog.Trace(ctx, fmt.Sprintf("created server instance group resource Id %s", data.ServerInstanceGroupId.ValueString()))
 
@@ -226,6 +252,16 @@ func (r *ServerInstanceGroupResource) Create(ctx context.Context, req resource.C
 
 			tflog.Trace(ctx, fmt.Sprintf("created network connection %s for server instance group resource Id %s", connection.LogicalNetworkId.ValueString(), data.ServerInstanceGroupId.ValueString()))
 		}
+	}
+
+	// Store the connections as the API returns them, so that computed values such as
+	// interface_count are known in state.
+	if data.NetworkConnections != nil {
+		networkConnections, err := r.readNetworkConnections(ctx, &resp.Diagnostics, serverInstanceGroup.Id)
+		if err != nil {
+			return
+		}
+		data.NetworkConnections = networkConnections
 	}
 
 	// Save data into Terraform state
@@ -262,17 +298,33 @@ func (r *ServerInstanceGroupResource) Read(ctx context.Context, req resource.Rea
 		return
 	}
 
-	data.InstanceCount = types.Int32Value(serverInstanceGroup.InstanceCount)
-	data.ServerTypeId = convertInt64IdToTfString(serverInstanceGroup.DefaultServerTypeId)
-	data.OsTemplateId = convertPtrInt64IdToTfString(serverInstanceGroup.OsTemplateId)
 	data.InfrastructureId = convertInt64IdToTfString(serverInstanceGroup.InfrastructureId)
-	data.Label = types.StringValue(serverInstanceGroup.Label)
-	data.Name = types.StringValue(*serverInstanceGroup.ServerGroupName)
+
+	// The group object holds the deployed configuration. Update writes the design
+	// configuration, which only reaches the deployed object with the next deploy, so
+	// read the design configuration to keep state in line with what Update writes.
+	config, response, err := r.client.ServerInstanceGroupAPI.
+		GetServerInstanceGroupConfig(ctx, serverInstanceGroupId).
+		Execute()
+	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "read Server Instance Group configuration") {
+		return
+	}
+
+	data.InstanceCount = types.Int32Value(config.InstanceCount)
+	data.ServerTypeId = convertInt64IdToTfString(config.DefaultServerTypeId)
+	data.OsTemplateId = convertPtrInt64IdToTfString(config.OsTemplateId)
+	data.Label = types.StringValue(config.Label)
+	data.Hostname = types.StringPointerValue(config.Hostname)
+	if config.ServerGroupName != nil {
+		data.Name = types.StringValue(*config.ServerGroupName)
+	} else if serverInstanceGroup.ServerGroupName != nil {
+		data.Name = types.StringValue(*serverInstanceGroup.ServerGroupName)
+	}
 
 	// Read storage controllers
-	if serverInstanceGroup.DefaultCustomStorageProfile != nil {
-		data.StorageControllers = make([]StorageControllerModel, 0, len(serverInstanceGroup.DefaultCustomStorageProfile.Controllers))
-		for _, controller := range serverInstanceGroup.DefaultCustomStorageProfile.Controllers {
+	if config.DefaultCustomStorageProfile != nil {
+		data.StorageControllers = make([]StorageControllerModel, 0, len(config.DefaultCustomStorageProfile.Controllers))
+		for _, controller := range config.DefaultCustomStorageProfile.Controllers {
 			storageController := StorageControllerModel{
 				StorageControllerId: types.StringValue(controller.Id),
 				Mode:                types.StringValue(controller.Mode),
@@ -297,9 +349,9 @@ func (r *ServerInstanceGroupResource) Read(ctx context.Context, req resource.Rea
 	}
 
 	// Read custom variables
-	if serverInstanceGroup.CustomVariables != nil {
-		data.CustomVariables = make([]CustomVariableModel, 0, len(serverInstanceGroup.CustomVariables))
-		for name, value := range serverInstanceGroup.CustomVariables {
+	if config.CustomVariables != nil {
+		data.CustomVariables = make([]CustomVariableModel, 0, len(config.CustomVariables))
+		for name, value := range config.CustomVariables {
 			data.CustomVariables = append(data.CustomVariables, CustomVariableModel{
 				Name:  types.StringValue(name),
 				Value: types.StringValue(fmt.Sprintf("%v", value)),
@@ -315,7 +367,11 @@ func (r *ServerInstanceGroupResource) Read(ctx context.Context, req resource.Rea
 		return
 	}
 
-	data.NetworkConnections = networkConnections
+	// An empty result is stored as null unless the prior state held an empty
+	// set, so that both an omitted block and an explicit [] stay in sync.
+	if len(networkConnections) > 0 || data.NetworkConnections != nil {
+		data.NetworkConnections = networkConnections
+	}
 
 	tflog.Trace(ctx, fmt.Sprintf("read %d network connections for server instance group resource Id %s", len(data.NetworkConnections), data.ServerInstanceGroupId.ValueString()))
 
@@ -338,22 +394,33 @@ func (r *ServerInstanceGroupResource) Update(ctx context.Context, req resource.U
 		return
 	}
 
-	_, response, err := r.client.ServerInstanceGroupAPI.
+	currentConfig, response, err := r.client.ServerInstanceGroupAPI.
 		GetServerInstanceGroupConfig(ctx, serverInstanceGroupId).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "update Server Instance Group") {
 		return
 	}
+	ifMatch := etagOrRevision(response, currentConfig.Revision)
 
 	osTemplateId, ok := convertTfStringToPtrInt64(&resp.Diagnostics, "OS Template Id", data.OsTemplateId)
 	if !ok {
 		return
 	}
 
+	serverTypeId, ok := convertTfStringToInt64(&resp.Diagnostics, "Server Type Id", data.ServerTypeId)
+	if !ok {
+		return
+	}
+
 	updates := sdk.ServerInstanceGroupUpdate{
-		Label:           sdk.PtrString(data.Label.ValueString()),
-		ServerGroupName: sdk.PtrString(data.Name.ValueString()),
-		InstanceCount:   sdk.PtrInt32(data.InstanceCount.ValueInt32()),
+		Label:               sdk.PtrString(data.Label.ValueString()),
+		ServerGroupName:     sdk.PtrString(data.Name.ValueString()),
+		InstanceCount:       sdk.PtrInt32(data.InstanceCount.ValueInt32()),
+		DefaultServerTypeId: sdk.PtrInt64(serverTypeId),
+	}
+
+	if !data.Hostname.IsNull() && !data.Hostname.IsUnknown() {
+		updates.Hostname = sdk.PtrString(data.Hostname.ValueString())
 	}
 
 	if osTemplateId != nil {
@@ -387,8 +454,19 @@ func (r *ServerInstanceGroupResource) Update(ctx context.Context, req resource.U
 
 		updates.DefaultCustomStorageProfile = &defaultCustomStorageProfile
 	} else {
-		updates.DefaultCustomStorageProfile = &sdk.ServerInstanceStorageProfile{
-			Controllers: []sdk.ServerInstanceStorageProfileController{},
+		// Only send an empty profile to clear one that was previously configured.
+		// Sending any profile counts as a custom RAID change, which requires the
+		// enableCustomRaidConfiguration quota, so omit it when there is nothing to clear.
+		var priorStorageControllers []StorageControllerModel
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("storage_controllers"), &priorStorageControllers)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if len(priorStorageControllers) > 0 {
+			updates.DefaultCustomStorageProfile = &sdk.ServerInstanceStorageProfile{
+				Controllers: []sdk.ServerInstanceStorageProfileController{},
+			}
 		}
 	}
 
@@ -411,13 +489,17 @@ func (r *ServerInstanceGroupResource) Update(ctx context.Context, req resource.U
 		updates.CustomVariables = map[string]interface{}{}
 	}
 
-	_, response, err = r.client.ServerInstanceGroupAPI.
+	updatedConfig, response, err := r.client.ServerInstanceGroupAPI.
 		UpdateServerInstanceGroupConfig(ctx, serverInstanceGroupId).
 		ServerInstanceGroupUpdate(updates).
-		IfMatch(response.Header[http.CanonicalHeaderKey("ETag")][0]).
+		IfMatch(ifMatch).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{200}, "update Server Instance Group") {
 		return
+	}
+
+	if data.Hostname.IsUnknown() {
+		data.Hostname = types.StringPointerValue(updatedConfig.Hostname)
 	}
 
 	tflog.Trace(ctx, fmt.Sprintf("updated server instance group resource Id %s", data.ServerInstanceGroupId.ValueString()))
@@ -490,6 +572,16 @@ func (r *ServerInstanceGroupResource) Update(ctx context.Context, req resource.U
 		}
 	}
 
+	// Store the connections as the API returns them, so that computed values such as
+	// interface_count are known in state.
+	if data.NetworkConnections != nil {
+		networkConnections, err := r.readNetworkConnections(ctx, &resp.Diagnostics, serverInstanceGroupId)
+		if err != nil {
+			return
+		}
+		data.NetworkConnections = networkConnections
+	}
+
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -509,7 +601,7 @@ func (r *ServerInstanceGroupResource) Delete(ctx context.Context, req resource.D
 		return
 	}
 
-	_, response, err := r.client.ServerInstanceGroupAPI.
+	serverInstanceGroup, response, err := r.client.ServerInstanceGroupAPI.
 		GetServerInstanceGroup(ctx, serverInstanceGroupId).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{200, 404}, "delete Server Instance Group") {
@@ -522,7 +614,7 @@ func (r *ServerInstanceGroupResource) Delete(ctx context.Context, req resource.D
 
 	response, err = r.client.ServerInstanceGroupAPI.
 		DeleteServerInstanceGroup(ctx, serverInstanceGroupId).
-		IfMatch(response.Header[http.CanonicalHeaderKey("ETag")][0]).
+		IfMatch(etagOrRevision(response, serverInstanceGroup.Revision)).
 		Execute()
 	if !ensureNoError(&resp.Diagnostics, err, response, []int{204, 404}, "delete Server Instance Group") {
 		return
@@ -556,11 +648,19 @@ func (r *ServerInstanceGroupResource) createNetworkConnection(ctx context.Contex
 		AccessMode:       accessMode,
 	}
 
-	if connection.Mtu.IsNull() {
+	if connection.Mtu.IsNull() || connection.Mtu.IsUnknown() {
 		request.Mtu = sdk.PtrInt32(1500) // Default MTU value
 	} else {
 		request.Mtu = sdk.PtrInt32(int32(connection.Mtu.ValueInt64()))
 	}
+
+	if connection.InterfaceCount.IsNull() || connection.InterfaceCount.IsUnknown() {
+		request.InterfaceCount = *sdk.NewNullableInt32(nil)
+	} else {
+		request.InterfaceCount = *sdk.NewNullableInt32(sdk.PtrInt32(int32(connection.InterfaceCount.ValueInt64())))
+	}
+
+	request.Dns = networkConnectionDns(connection, NetworkConnectionModel{})
 
 	_, response, err := r.client.ServerInstanceGroupAPI.
 		CreateServerInstanceGroupNetworkConfigurationConnection(ctx, serverInstanceGroupId).
@@ -592,13 +692,19 @@ func (r *ServerInstanceGroupResource) readNetworkConnections(ctx context.Context
 		} else {
 			result[i].Mtu = types.Int64Null()
 		}
+		if conn.InterfaceCount.Get() != nil {
+			result[i].InterfaceCount = types.Int64Value(int64(*conn.InterfaceCount.Get()))
+		} else {
+			result[i].InterfaceCount = types.Int64Null()
+		}
+		setNetworkConnectionDns(&result[i], conn.Dns)
 	}
 
 	return result, nil
 }
 
 func (r *ServerInstanceGroupResource) updateNetworkConnection(ctx context.Context, diagnostics *diag.Diagnostics, serverInstanceGroupId int64, connection NetworkConnectionModel, existingConnection NetworkConnectionModel) error {
-	logicalNetworkId, ok := convertTfStringToFloat32(diagnostics, "Logical Network Id", connection.LogicalNetworkId)
+	logicalNetworkId, ok := convertTfStringToInt64(diagnostics, "Logical Network Id", connection.LogicalNetworkId)
 	if !ok {
 		return fmt.Errorf("invalid Logical Network Id: %s", connection.LogicalNetworkId.ValueString())
 	}
@@ -617,12 +723,24 @@ func (r *ServerInstanceGroupResource) updateNetworkConnection(ctx context.Contex
 		request.AccessMode = &accessMode
 	}
 
-	if connection.Mtu != existingConnection.Mtu {
+	if !connection.Mtu.IsUnknown() && connection.Mtu != existingConnection.Mtu {
 		if connection.Mtu.IsNull() {
 			request.Mtu = nil
 		} else {
 			request.Mtu = sdk.PtrInt32(int32(connection.Mtu.ValueInt64()))
 		}
+	}
+
+	if !connection.InterfaceCount.IsUnknown() && connection.InterfaceCount != existingConnection.InterfaceCount {
+		if connection.InterfaceCount.IsNull() {
+			request.InterfaceCount = *sdk.NewNullableInt32(nil)
+		} else {
+			request.InterfaceCount = *sdk.NewNullableInt32(sdk.PtrInt32(int32(connection.InterfaceCount.ValueInt64())))
+		}
+	}
+
+	if networkConnectionDnsChanged(connection, existingConnection) {
+		request.Dns = networkConnectionDns(connection, existingConnection)
 	}
 
 	_, response, err := r.client.ServerInstanceGroupAPI.

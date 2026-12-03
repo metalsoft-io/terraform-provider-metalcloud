@@ -135,7 +135,21 @@ func ensureNoError(diagnostics *diag.Diagnostics, err error, result *http.Respon
 	return true
 }
 
-func deployInfrastructure(ctx context.Context, client *sdk.APIClient, dataInfrastructureId types.String, dataAllowDataLoss types.Bool, dataAwaitDeployFinish types.Bool, diagnostics *diag.Diagnostics) bool {
+// buildDeployOptions assembles the deploy request body from the Terraform attributes shared by the
+// infrastructure and infrastructure deployer resources.
+func buildDeployOptions(allowDataLoss types.Bool, attemptSoftShutdown types.Bool, softShutdownTimeoutSeconds types.Int64, attemptHardShutdown types.Bool, forceShutdown types.Bool) sdk.InfrastructureDeployOptions {
+	return sdk.InfrastructureDeployOptions{
+		AllowDataLoss: allowDataLoss.ValueBool(),
+		ShutdownOptions: sdk.InfrastructureDeployShutdownOptions{
+			AttemptSoftShutdown: attemptSoftShutdown.ValueBool(),
+			SoftShutdownTimeout: float32(softShutdownTimeoutSeconds.ValueInt64()),
+			AttemptHardShutdown: attemptHardShutdown.ValueBool(),
+			ForceShutdown:       forceShutdown.ValueBool(),
+		},
+	}
+}
+
+func deployInfrastructure(ctx context.Context, client *sdk.APIClient, dataInfrastructureId types.String, deployOptions sdk.InfrastructureDeployOptions, dataAwaitDeployFinish types.Bool, diagnostics *diag.Diagnostics) bool {
 	infrastructureId, ok := convertTfStringToInt64(diagnostics, "Infrastructure Id", dataInfrastructureId)
 	if !ok {
 		return false
@@ -156,9 +170,7 @@ func deployInfrastructure(ctx context.Context, client *sdk.APIClient, dataInfras
 
 	_, response, err = client.InfrastructureAPI.
 		DeployInfrastructure(ctx, infrastructureId).
-		InfrastructureDeployOptions(sdk.InfrastructureDeployOptions{
-			AllowDataLoss: dataAllowDataLoss.ValueBool(),
-		}).
+		InfrastructureDeployOptions(deployOptions).
 		Execute()
 	if !ensureNoError(diagnostics, err, response, []int{202}, "deploy Infrastructure") {
 		return false
@@ -166,7 +178,7 @@ func deployInfrastructure(ctx context.Context, client *sdk.APIClient, dataInfras
 
 	if dataAwaitDeployFinish.ValueBool() {
 		// Wait for the deployment finish or timeout
-		timeout := time.After(30 * time.Minute)
+		timeout := time.After(2 * time.Hour)
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -184,13 +196,84 @@ func deployInfrastructure(ctx context.Context, client *sdk.APIClient, dataInfras
 					return false
 				}
 
-				if strings.ToLower(*infrastructure.Config.DeployStatus) == "finished" {
+				if strings.ToLower(infrastructure.Config.GetDeployStatus()) == "finished" {
 					tflog.Trace(ctx, fmt.Sprintf("infrastructure Id %s deployment finished", dataInfrastructureId.ValueString()))
 					return true
+				}
+
+				// deployStatus has no failed state: a deploy whose jobs fail (for example on
+				// validation) stays "ongoing". Check the deploy's job group for failed jobs.
+				if deployFailed(ctx, client, infrastructure, dataInfrastructureId, diagnostics) {
+					return false
 				}
 			}
 		}
 	}
 
 	return true
+}
+
+// deployFailed reports whether the infrastructure's current deploy job group has jobs in error,
+// adding a diagnostic when it does. If the job group cannot be read (for example because the
+// caller lacks permission to read job groups), it logs a warning and reports no failure so that
+// polling falls back to waiting on deployStatus.
+func deployFailed(ctx context.Context, client *sdk.APIClient, infrastructure *sdk.Infrastructure, dataInfrastructureId types.String, diagnostics *diag.Diagnostics) bool {
+	jobGroupId, ok := infrastructure.Config.GetInfrastructureDeployIdOk()
+	if !ok || jobGroupId == nil {
+		return false
+	}
+
+	stats, response, err := client.JobAPI.GetJobGroupStatistics(ctx, *jobGroupId).Execute()
+	if err != nil || response == nil || response.StatusCode != 200 {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		tflog.Warn(ctx, fmt.Sprintf("unable to read deploy job group %d for infrastructure Id %s (status %d): %v; waiting on deploy status only",
+			*jobGroupId, dataInfrastructureId.ValueString(), status, err))
+		return false
+	}
+
+	if stats.JobsThrownError > 0 {
+		diagnostics.AddError(
+			"Deploy Failed",
+			fmt.Sprintf("Deploy of infrastructure Id %s failed: %d of %d jobs in deploy job group %d are in error. "+
+				"Inspect the job group in MetalCloud, fix the cause and retry or cancel the deploy before applying again.",
+				dataInfrastructureId.ValueString(), stats.JobsThrownError, stats.JobsTotal, *jobGroupId),
+		)
+		return true
+	}
+
+	return false
+}
+
+// parseInfrastructureChildImportId parses an import Id of the form "<infrastructure_id>:<id>",
+// used by resources that can only be read through their infrastructure.
+func parseInfrastructureChildImportId(diagnostics *diag.Diagnostics, importId string, idName string) (int64, int64, bool) {
+	parts := strings.Split(importId, ":")
+	if len(parts) == 2 {
+		infrastructureId, errInfrastructure := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+		childId, errChild := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		if errInfrastructure == nil && errChild == nil && infrastructureId > 0 && childId > 0 {
+			return infrastructureId, childId, true
+		}
+	}
+
+	diagnostics.AddError(
+		"Invalid Import Id",
+		fmt.Sprintf("Expected an import Id of the form <infrastructure_id>:<%s>, for example 1234:5678, got %q.", idName, importId),
+	)
+	return 0, 0, false
+}
+
+// etagOrRevision returns the ETag header of response, or revision when the response has no ETag,
+// for use as the If-Match value of a following change.
+func etagOrRevision(response *http.Response, revision int64) string {
+	if response != nil {
+		if etag := response.Header.Get("ETag"); etag != "" {
+			return etag
+		}
+	}
+
+	return strconv.FormatInt(revision, 10)
 }
